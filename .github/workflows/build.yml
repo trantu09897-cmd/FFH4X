@@ -25,13 +25,12 @@ jobs:
         run: |
           set -e
           sudo apt-get update -y
-          sudo apt-get install -y make git curl wget xz-utils zip unzip perl fakeroot dpkg-dev libssl-dev libxml2-dev libtinfo5 ldid || \
-          sudo apt-get install -y make git curl wget xz-utils zip unzip perl fakeroot dpkg-dev libssl-dev libxml2-dev libtinfo5
+          sudo apt-get install -y make git curl wget xz-utils zip unzip perl fakeroot dpkg-dev libssl-dev libxml2-dev libtinfo5 jq ldid || \
+          sudo apt-get install -y make git curl wget xz-utils zip unzip perl fakeroot dpkg-dev libssl-dev libxml2-dev libtinfo5 jq
           if ! command -v ldid >/dev/null 2>&1; then
             sudo curl -L --retry 3 -o /usr/local/bin/ldid https://github.com/ProcursusTeam/ldid/releases/download/v2.1.5-procursus7/ldid_linux_x86_64
             sudo chmod +x /usr/local/bin/ldid
           fi
-          ldid -h >/dev/null 2>&1 || ldid -v || true
           echo "ldid: $(command -v ldid)"
 
       - name: 3. Cai Theos + iOS SDK
@@ -42,7 +41,6 @@ jobs:
           rm -rf "$RUNNER_TEMP/sdkrepo"
           if ! { git clone --depth 1 --filter=blob:none --sparse https://github.com/theos/sdks.git "$RUNNER_TEMP/sdkrepo" \
                  && git -C "$RUNNER_TEMP/sdkrepo" sparse-checkout set iPhoneOS16.5.sdk; }; then
-            echo "sparse that bai, clone het repo sdks"
             rm -rf "$RUNNER_TEMP/sdkrepo"
             git clone --depth 1 https://github.com/theos/sdks.git "$RUNNER_TEMP/sdkrepo"
           fi
@@ -51,20 +49,27 @@ jobs:
           rm -rf "$RUNNER_TEMP/sdkrepo"
           echo "THEOS=$RUNNER_TEMP/theos" >> $GITHUB_ENV
           echo "$RUNNER_TEMP/theos/bin" >> $GITHUB_PATH
-          echo "---- SDK ----"
           ls -d "$RUNNER_TEMP"/theos/sdks/*.sdk
 
-      - name: 4. Tai toolchain clang (Linux -> iOS)
+      - name: 4. Tai toolchain clang moi hon (Linux -> iOS)
         shell: bash
         run: |
           set -e
           cd "$RUNNER_TEMP"
-          curl -L --fail --retry 3 -o tc.tar.lzma https://github.com/sbingner/llvm-project/releases/download/v10.0.0-1/linux-ios-arm64e-clang-toolchain.tar.lzma
+          TC_URL=$(curl -fsSL https://api.github.com/repos/theos/toolchain/releases/latest | jq -r '.assets[]?.browser_download_url | select(test("linux.*(arm64|x86_64).*tar\\.(xz|zst|lzma|gz)$"; "i"))' | head -n 1 || true)
+          if [ -z "$TC_URL" ]; then
+            echo "::error::Khong tu dong tim duoc asset toolchain Linux moi tu theos/toolchain; hay dien URL toolchain truc tiep vao Step 4."
+            exit 1
+          fi
+          echo "Tai toolchain: $TC_URL"
+          curl -L --fail --retry 3 -o toolchain.archive "$TC_URL"
           rm -rf "$THEOS/toolchain/linux/iphone"
           mkdir -p "$THEOS/toolchain/linux/iphone"
-          tar -xf tc.tar.lzma -C "$THEOS/toolchain/linux/iphone" --strip-components=1
-          chmod +x "$THEOS/toolchain/linux/iphone/bin/"*
-          ls "$THEOS/toolchain/linux/iphone/bin" | head -20
+          case "$TC_URL" in
+            *.tar.zst) tar --zstd -xf toolchain.archive -C "$THEOS/toolchain/linux/iphone" --strip-components=1 ;;
+            *)         tar -xf toolchain.archive -C "$THEOS/toolchain/linux/iphone" --strip-components=1 ;;
+          esac
+          chmod +x "$THEOS/toolchain/linux/iphone/bin/"* 2>/dev/null || true
           "$THEOS/toolchain/linux/iphone/bin/clang" --version
 
       - name: 5. Tim file zip hoac source
@@ -74,12 +79,10 @@ jobs:
           SRC=""
           for Z in *.zip; do
             [ -f "$Z" ] || continue
-            echo "== Thu $Z"
             rm -rf _try && mkdir -p _try
             if unzip -q -o "$Z" -d _try 2>/dev/null; then
               M=$(find _try -maxdepth 4 \( -name Makefile.app -o -name Makefile \) 2>/dev/null | head -1)
               if [ -n "$M" ]; then
-                echo "OK: $Z co $M"
                 SRC=$(dirname "$M")
                 break
               fi
@@ -87,10 +90,7 @@ jobs:
           done
           if [ -z "$SRC" ]; then
             M=$(find . -maxdepth 4 \( -name Makefile.app -o -name Makefile \) 2>/dev/null | head -1)
-            if [ -n "$M" ]; then
-              echo "OK: dung source da giai nen tai $M"
-              SRC=$(dirname "$M")
-            fi
+            [ -n "$M" ] && SRC=$(dirname "$M")
           fi
           if [ -z "$SRC" ]; then
             echo "::error::Khong tim thay zip hoac thu muc nao chua Makefile/Makefile.app"
@@ -105,10 +105,8 @@ jobs:
           set -o pipefail
           cd "$SRC"
           SDK=$(basename "$(ls -d "$THEOS"/sdks/iPhoneOS*.sdk | sort -V | tail -1)" .sdk | sed 's/^iPhoneOS//')
-          echo "Dung SDK: $SDK"
           MK=Makefile
-          if [ -f Makefile.app ]; then MK=Makefile.app; fi
-          echo "Dung makefile: $MK"
+          [ -f Makefile.app ] && MK=Makefile.app
           sed -i -E "s/iphone:clang:[0-9.]+/iphone:clang:$SDK/" "$MK" || true
           make -f "$MK" clean THEOS="$THEOS" >/dev/null 2>&1 || true
           if make -f "$MK" package FINALPACKAGE=1 THEOS="$THEOS" > build.log 2>&1; then
@@ -143,10 +141,7 @@ jobs:
         shell: bash
         run: |
           F=$(ls "$SRC"/packages/*.ipa "$SRC"/packages/*.tipa "$SRC"/packages/*.deb 2>/dev/null | head -1)
-          if [ -z "$F" ]; then
-            echo "::warning::Khong co file nao trong packages/ - bo qua buoc Release"
-            exit 0
-          fi
+          [ -z "$F" ] && exit 0
           gh release delete build --yes --cleanup-tag 2>/dev/null || true
           gh release create build "$F" --title "Build $GITHUB_RUN_NUMBER" --notes "Auto build $GITHUB_SHA"
         env:
