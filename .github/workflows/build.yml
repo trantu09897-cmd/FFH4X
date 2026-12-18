@@ -32,8 +32,27 @@ jobs:
             sudo curl -L --retry 3 -o /usr/local/bin/ldid https://github.com/ProcursusTeam/ldid/releases/download/v2.1.5-procursus7/ldid_linux_x86_64
             sudo chmod +x /usr/local/bin/ldid
           fi
+                    if ! command -v ldid >/dev/null 2>&1; then
+            sudo curl -L --retry 3 -o /usr/local/bin/ldid https://github.com/ProcursusTeam/ldid/releases/download/v2.1.5-procursus7/ldid_linux_x86_64
+            sudo chmod +x /usr/local/bin/ldid
+          fi
           ldid -h >/dev/null 2>&1 || ldid -v || true
           echo "ldid: $(command -v ldid)"
+
+          # Fix loi thieu libtinfo.so.5 tren Ubuntu runner moi
+          if ! ldconfig -p 2>/dev/null | grep -q 'libtinfo\.so\.5'; then
+            sudo apt-get install -y libtinfo5 || {
+              curl -fsSL -o /tmp/libtinfo5.deb http://security.ubuntu.com/ubuntu/pool/main/n/ncurses/libtinfo5_6.3-2ubuntu0.1_amd64.deb || \
+              curl -fsSL -o /tmp/libtinfo5.deb http://archive.ubuntu.com/ubuntu/pool/main/n/ncurses/libtinfo5_6.4-4ubuntu1_amd64.deb || true
+              if [ -s /tmp/libtinfo5.deb ]; then
+                sudo dpkg -i /tmp/libtinfo5.deb || true
+              fi
+            }
+          fi
+          if [ ! -e /lib/x86_64-linux-gnu/libtinfo.so.5 ] && [ -e /lib/x86_64-linux-gnu/libtinfo.so.6 ]; then
+            sudo ln -sf /lib/x86_64-linux-gnu/libtinfo.so.6 /lib/x86_64-linux-gnu/libtinfo.so.5
+          fi
+          sudo ldconfig || true
 
       - name: 3. Cai Theos + iOS SDK
         shell: bash
