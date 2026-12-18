@@ -1,0 +1,106 @@
+name: Build IPA (Theos)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, master ]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: macos-14
+    steps:
+      - name: 1. Lay source
+        uses: actions/checkout@v4
+
+      - name: 2. Tim file zip va giai nen
+        shell: bash
+        run: |
+          set -e
+          SRC=""
+          for Z in *.zip; do
+            [ -f "$Z" ] || continue
+            echo "== Thu $Z"
+            rm -rf _try && mkdir -p _try
+            if unzip -q -o "$Z" -d _try 2>/dev/null; then
+              M=$(find _try -maxdepth 4 \( -name Makefile.app -o -name Makefile \) 2>/dev/null | head -1)
+              if [ -n "$M" ]; then
+                echo "OK: $Z co $M"
+                SRC=$(dirname "$M")
+                break
+              fi
+            fi
+            echo "   -> khong co Makefile, bo qua"
+          done
+          if [ -z "$SRC" ]; then
+            echo "::error::Khong tim thay zip nao chua Makefile hoac Makefile.app"
+            exit 1
+          fi
+          echo "SRC=$SRC" >> $GITHUB_ENV
+          echo "---- noi dung thu muc build ----"
+          ls -la "$SRC"
+
+      - name: 3. Cai Theos + SDK
+        shell: bash
+        run: |
+          set -e
+          brew install ldid xz >/dev/null 2>&1 || true
+          git clone --depth 1 --recursive https://github.com/theos/theos.git "$RUNNER_TEMP/theos"
+          git clone --depth 1 https://github.com/theos/sdks.git "$RUNNER_TEMP/theos/sdks"
+          rm -rf "$RUNNER_TEMP/theos/sdks/.git"
+          echo "THEOS=$RUNNER_TEMP/theos" >> $GITHUB_ENV
+          echo "$RUNNER_TEMP/theos/bin" >> $GITHUB_PATH
+          echo "---- SDK da tai ----"
+          ls -d "$RUNNER_TEMP"/theos/sdks/*.sdk
+
+      - name: 4. Build
+        shell: bash
+        run: |
+          set -o pipefail
+          cd "$SRC"
+          SDK=$(ls -d "$THEOS"/sdks/iPhoneOS*.sdk | sort -V | tail -1 | xargs basename | sed 's/^iPhoneOS//; s/\.sdk$//')
+          echo "Dung SDK: $SDK"
+          MK=Makefile
+          if [ -f Makefile.app ]; then MK=Makefile.app; fi
+          echo "Dung makefile: $MK"
+          sed -i '' -E "s/iphone:clang:[0-9.]+/iphone:clang:$SDK/" "$MK" || true
+          grep -n "iphone:clang" "$MK" || true
+          make -f "$MK" clean >/dev/null 2>&1 || true
+          if ! make -f "$MK" package FINALPACKAGE=1 2>&1 | tail -250; then
+            echo "::warning::Build arm64+arm64e that bai, thu lai chi arm64"
+            make -f "$MK" clean >/dev/null 2>&1 || true
+            make -f "$MK" package ARCHS=arm64 FINALPACKAGE=1 2>&1 | tail -250
+          fi
+          echo "---- packages ----"
+          ls -la packages || true
+
+      - name: 5. Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-output
+          if-no-files-found: warn
+          path: |
+            **/packages/*.ipa
+            **/packages/*.tipa
+            **/packages/*.deb
+
+      - name: 6. Tao Release
+        shell: bash
+        run: |
+          set -e
+          F=$(ls "$SRC"/packages/*.ipa "$SRC"/packages/*.tipa "$SRC"/packages/*.deb 2>/dev/null | head -1)
+          if [ -z "$F" ]; then
+            echo "::error::Build khong ra file nao trong packages/"
+            exit 1
+          fi
+          echo "File: $F"
+          gh release delete build --yes --cleanup-tag 2>/dev/null || true
+          gh release create build "$F" --title "Build $GITHUB_RUN_NUMBER" --notes "Auto build $GITHUB_SHA"
+        env:
+          GH_TOKEN: ${{ github.token }}
