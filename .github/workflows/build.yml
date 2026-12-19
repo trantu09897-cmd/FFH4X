@@ -1,6 +1,5 @@
 name: Build IPA
 
-# Chi dung runner Linux -> hang doi vai giay, khong bi treo "Queued" nhu macOS
 on:
   workflow_dispatch:
   push:
@@ -22,7 +21,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/theos
-          key: theos-linux-v10-sdk16
+          key: theos-linux-v10-sdk16-${{ hashFiles('.github/workflows/*.yml') }}
 
       - name: 3. Cai goi he thong + libtinfo5
         shell: bash
@@ -32,7 +31,6 @@ jobs:
           sudo apt-get install -y make git curl wget xz-utils zip unzip perl fakeroot dpkg-dev \
                                   build-essential libssl-dev libxml2-dev || true
 
-          # clang 10 cua Theos can libtinfo.so.5 - Ubuntu 24.04 da bo goi nay
           if ! ldconfig -p | grep -q 'libtinfo.so.5'; then
             for U in \
               "http://archive.ubuntu.com/ubuntu/pool/universe/n/ncurses/libtinfo5_6.3-2_amd64.deb" \
@@ -73,6 +71,7 @@ jobs:
             rm -rf "$THEOS/toolchain/linux/iphone"
             mkdir -p "$THEOS/toolchain/linux/iphone"
             tar -xf /tmp/tc.tar.lzma -C "$THEOS/toolchain/linux/iphone" --strip-components=1
+            chmod -x "$THEOS/toolchain/linux/iphone/bin/"* 2>/dev/null || true
             chmod +x "$THEOS/toolchain/linux/iphone/bin/"*
           fi
           "$THEOS/toolchain/linux/iphone/bin/clang" --version | head -2
@@ -88,7 +87,7 @@ jobs:
             if unzip -q -o "$Z" -d _try 2>/dev/null; then
               M=$(find _try -maxdepth 4 \( -name Makefile.app -o -name Makefile \) 2>/dev/null | head -1)
               if [ -n "$M" ]; then
-                SRC=$(dirname "$M")
+                SRC=$(pwd)/"$(dirname "$M")"
                 echo "OK: $Z -> $SRC"
                 break
               fi
@@ -96,7 +95,7 @@ jobs:
           done
           if [ -z "$SRC" ]; then
             M=$(find . -maxdepth 3 \( -name Makefile.app -o -name Makefile \) -not -path './_try/*' 2>/dev/null | head -1)
-            [ -n "$M" ] && SRC=$(dirname "$M")
+            [ -n "$M" ] && SRC=$(pwd)/"$(dirname "$M")"
           fi
           if [ -z "$SRC" ]; then echo "::error::Khong tim thay Makefile / Makefile.app"; exit 1; fi
           echo "SRC=$SRC" >> $GITHUB_ENV
@@ -113,19 +112,26 @@ jobs:
           perl -pi -e 's/iphone:clang:[0-9][0-9.]*/iphone:clang:latest/g' "$MK"
           grep -n "iphone:clang" "$MK" || true
 
+          COMPAT_FLAGS="-Wno-error -include stdlib.h -include math.h"
+
           make -f "$MK" clean THEOS="$THEOS" >/dev/null 2>&1 || true
-          if make -f "$MK" package FINALPACKAGE=1 THEOS="$THEOS" > build.log 2>&1; then
+          if make -f "$MK" package FINALPACKAGE=1 THEOS="$THEOS" \
+               TARGET_CFLAGS="$COMPAT_FLAGS" TARGET_CXXFLAGS="$COMPAT_FLAGS" > build.log 2>&1; then
             echo "==== BUILD OK ===="; tail -25 build.log
           else
-            echo "==== FAIL lan 1 (arm64+arm64e) - thu lai arm64 ===="
-            tail -120 build.log
+            echo "==== FAIL lan 1 (arm64+arm64e) - error lines ===="
+            grep -nE "error:|undefined reference|No such file|ld: " build.log | tail -n 40 || true
+            tail -n 60 build.log
+
             make -f "$MK" clean THEOS="$THEOS" >/dev/null 2>&1 || true
-            if make -f "$MK" package ARCHS=arm64 FINALPACKAGE=1 THEOS="$THEOS" > build2.log 2>&1; then
+            if make -f "$MK" package ARCHS=arm64 FINALPACKAGE=1 THEOS="$THEOS" \
+                 TARGET_CFLAGS="$COMPAT_FLAGS" TARGET_CXXFLAGS="$COMPAT_FLAGS" > build2.log 2>&1; then
               echo "==== BUILD OK (arm64) ===="; tail -25 build2.log
             else
-              echo "==== FAIL lan 2 ===="
-              tail -200 build2.log
-              echo "::error::Compile loi - xem log phia tren"
+              echo "==== FAIL lan 2 - error lines ===="
+              grep -nE "error:|undefined reference|No such file|ld: " build2.log | tail -n 60 || true
+              tail -n 80 build2.log
+              echo "::error::Compile loi - tai artifact build2.log de xem chi tiet"
               exit 1
             fi
           fi
