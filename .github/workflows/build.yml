@@ -1,5 +1,6 @@
 name: Build IPA
 
+# Chi dung runner Linux -> hang doi vai giay, khong bi treo "Queued" nhu macOS
 on:
   workflow_dispatch:
   push:
@@ -10,130 +11,98 @@ permissions:
 
 jobs:
   build:
-    # Thu lan luot: macOS (Xcode SDK, chuan nhat) -> macOS cu -> Linux (Theos toolchain)
-    # fail-fast: false => job nay chet thi job khac van chay tiep
-    strategy:
-      fail-fast: false
-      max-parallel: 3
-      matrix:
-        os: [ macos-15, macos-13, ubuntu-latest ]
-    runs-on: ${{ matrix.os }}
-    continue-on-error: true
-    timeout-minutes: 90
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
 
     steps:
       - name: 1. Lay source
         uses: actions/checkout@v4
 
-      # ---------------- macOS: toolchain co san trong Xcode ----------------
-      - name: 2a. Cai Theos (macOS)
-        if: runner.os == 'macOS'
-        shell: bash
-        run: |
-          set -e
-          git clone --depth 1 --recursive https://github.com/theos/theos.git "$RUNNER_TEMP/theos"
-          echo "THEOS=$RUNNER_TEMP/theos" >> $GITHUB_ENV
-          echo "$RUNNER_TEMP/theos/bin" >> $GITHUB_PATH
-          brew install ldid xz >/dev/null 2>&1 || true
-          xcodebuild -version || true
-          ls "$RUNNER_TEMP/theos/bin"
+      - name: 2. Cache Theos
+        uses: actions/cache@v4
+        with:
+          path: ~/theos
+          key: theos-linux-v10-sdk16
 
-      # ---------------- Linux: Theos + SDK + toolchain clang ----------------
-      - name: 2b. Cai goi + ldid (Linux)
-        if: runner.os == 'Linux'
+      - name: 3. Cai goi he thong + libtinfo5
         shell: bash
         run: |
           set -e
           sudo apt-get update -y
           sudo apt-get install -y make git curl wget xz-utils zip unzip perl fakeroot dpkg-dev \
-                                  libssl-dev libxml2-dev build-essential || true
-          # --- libtinfo5: bat buoc cho toolchain clang 10, Ubuntu 24.04 khong con goi nay ---
-          if ! ldconfig -p | grep -q libtinfo.so.5; then
-            rm -rf "$HOME/tinfo5" && mkdir -p "$HOME/tinfo5"
-            curl -sSL --retry 3 -o /tmp/tinfo5.deb \
-              http://archive.ubuntu.com/ubuntu/pool/universe/n/ncurses/libtinfo5_6.3-2_amd64.deb || true
-            if [ -s /tmp/tinfo5.deb ]; then
-              dpkg-deb -x /tmp/tinfo5.deb "$HOME/tinfo5" || true
-              find "$HOME/tinfo5" -name 'libtinfo.so*' -exec cp -a {} /tmp/ \; || true
-              ls -la "$HOME/tinfo5/usr/lib/x86_64-linux-gnu" 2>/dev/null || true
-            fi
-          fi
-          # --- ldid ---
-          if ! command -v ldid >/dev/null 2>&1; then
-            curl -sSL --retry 3 -o /usr/local/bin/ldid \
-              https://github.com/ProcursusTeam/ldid/releases/download/v2.1.5-procursus7/ldid_linux_x86_64 \
-              && chmod +x /usr/local/bin/ldid || true
-          fi
-          ldid -v 2>&1 | head -2 || true
+                                  build-essential libssl-dev libxml2-dev || true
 
-      - name: 3b. Cai Theos + SDK + toolchain (Linux)
-        if: runner.os == 'Linux'
+          # clang 10 cua Theos can libtinfo.so.5 - Ubuntu 24.04 da bo goi nay
+          if ! ldconfig -p | grep -q 'libtinfo.so.5'; then
+            for U in \
+              "http://archive.ubuntu.com/ubuntu/pool/universe/n/ncurses/libtinfo5_6.3-2_amd64.deb" \
+              "http://archive.ubuntu.com/ubuntu/pool/universe/n/ncurses/libtinfo5_6.2-0ubuntu2.1_amd64.deb" \
+              "http://security.ubuntu.com/ubuntu/pool/universe/n/ncurses/libtinfo5_6.2-0ubuntu2.1_amd64.deb" ; do
+              echo "-- thu $U"
+              if curl -fsSL --retry 2 -o /tmp/tinfo5.deb "$U"; then
+                sudo dpkg -i /tmp/tinfo5.deb || sudo dpkg-deb -x /tmp/tinfo5.deb /
+                break
+              fi
+            done
+          fi
+          sudo ldconfig || true
+          ldconfig -p | grep -c 'libtinfo.so.5' || true
+
+      - name: 4. Cai Theos + SDK 16.5 + toolchain clang
         shell: bash
         run: |
           set -e
-          git clone --depth 1 --recursive https://github.com/theos/theos.git "$RUNNER_TEMP/theos"
-          mkdir -p "$RUNNER_TEMP/theos/sdks"
-          rm -rf "$RUNNER_TEMP/sdkrepo"
-          if ! { git clone --depth 1 --filter=blob:none --sparse https://github.com/theos/sdks.git "$RUNNER_TEMP/sdkrepo" \
-                 && git -C "$RUNNER_TEMP/sdkrepo" sparse-checkout set iPhoneOS16.5.sdk; }; then
-            rm -rf "$RUNNER_TEMP/sdkrepo"
-            git clone --depth 1 https://github.com/theos/sdks.git "$RUNNER_TEMP/sdkrepo"
+          export THEOS="$HOME/theos"
+          if [ ! -x "$THEOS/bin/theos" ] || [ -z "$(ls -d $THEOS/sdks/*.sdk 2>/dev/null)" ]; then
+            rm -rf "$THEOS"
+            git clone --depth 1 --recursive https://github.com/theos/theos.git "$THEOS"
+            rm -rf /tmp/sdkrepo
+            git clone --depth 1 --filter=blob:none --sparse https://github.com/theos/sdks.git /tmp/sdkrepo
+            git -C /tmp/sdkrepo sparse-checkout set iPhoneOS16.5.sdk || true
+            mkdir -p "$THEOS/sdks"
+            cp -a /tmp/sdkrepo/iPhoneOS*.sdk "$THEOS/sdks/" 2>/dev/null || true
+            rm -rf /tmp/sdkrepo
           fi
-          mv "$RUNNER_TEMP/sdkrepo"/iPhoneOS*.sdk "$RUNNER_TEMP/theos/sdks/" 2>/dev/null || true
-          rm -rf "$RUNNER_TEMP/sdkrepo"
-          echo "THEOS=$RUNNER_TEMP/theos" >> $GITHUB_ENV
-          echo "$RUNNER_TEMP/theos/bin" >> $GITHUB_PATH
-          ls -d "$RUNNER_TEMP"/theos/sdks/*.sdk
+          echo "THEOS=$THEOS" >> $GITHUB_ENV
+          echo "$THEOS/bin" >> $GITHUB_PATH
+          ls -d "$THEOS"/sdks/*.sdk
 
-          # toolchain clang 10 -> iOS
-          curl -L --fail --retry 3 -o "$RUNNER_TEMP/tc.tar.lzma" \
-            https://github.com/sbingner/llvm-project/releases/download/v10.0.0-1/linux-ios-arm64e-clang-toolchain.tar.lzma
-          rm -rf "$RUNNER_TEMP/theos/toolchain/linux/iphone"
-          mkdir -p "$RUNNER_TEMP/theos/toolchain/linux/iphone"
-          tar -xf "$RUNNER_TEMP/tc.tar.lzma" -C "$RUNNER_TEMP/theos/toolchain/linux/iphone" --strip-components=1
-          chmod +x "$RUNNER_TEMP/theos/toolchain/linux/iphone/bin/"*
-          # tro libtinfo5 neu da tai
-          if [ -d "$HOME/tinfo5" ]; then
-            cp -a "$HOME"/tinfo5/usr/lib/x86_64-linux-gnu/lib* "$RUNNER_TEMP/theos/toolchain/linux/iphone/lib/" 2>/dev/null || true
+          if [ ! -x "$THEOS/toolchain/linux/iphone/bin/clang" ]; then
+            curl -L --fail --retry 3 -o /tmp/tc.tar.lzma \
+              https://github.com/sbingner/llvm-project/releases/download/v10.0.0-1/linux-ios-arm64e-clang-toolchain.tar.lzma
+            rm -rf "$THEOS/toolchain/linux/iphone"
+            mkdir -p "$THEOS/toolchain/linux/iphone"
+            tar -xf /tmp/tc.tar.lzma -C "$THEOS/toolchain/linux/iphone" --strip-components=1
+            chmod +x "$THEOS/toolchain/linux/iphone/bin/"*
           fi
-          "$RUNNER_TEMP/theos/toolchain/linux/iphone/bin/clang" --version
+          "$THEOS/toolchain/linux/iphone/bin/clang" --version | head -2
 
-      # ---------------- Chung: tim zip + build ----------------
-      - name: 4. Tim project trong file zip
+      - name: 5. Tim project trong zip
         shell: bash
         run: |
           set -e
           SRC=""
           for Z in $(ls *.zip 2>/dev/null); do
-            [ -f "$Z" ] || continue
-            echo "== Thu $Z"
+            echo "== thu $Z"
             rm -rf _try && mkdir -p _try
             if unzip -q -o "$Z" -d _try 2>/dev/null; then
               M=$(find _try -maxdepth 4 \( -name Makefile.app -o -name Makefile \) 2>/dev/null | head -1)
               if [ -n "$M" ]; then
-                echo "OK: $Z -> $M"
                 SRC=$(dirname "$M")
-                echo "SRC=$SRC" >> $GITHUB_ENV
+                echo "OK: $Z -> $SRC"
                 break
               fi
             fi
-            echo "   -> khong co Makefile"
           done
           if [ -z "$SRC" ]; then
-            # truong hop source nam thang trong repo (khong zip)
             M=$(find . -maxdepth 3 \( -name Makefile.app -o -name Makefile \) -not -path './_try/*' 2>/dev/null | head -1)
-            if [ -n "$M" ]; then
-              SRC=$(dirname "$M")
-              echo "Khong co zip, dung source trong repo: $SRC"
-              echo "SRC=$SRC" >> $GITHUB_ENV
-            else
-              echo "::error::Khong tim thay Makefile / Makefile.app"
-              exit 1
-            fi
+            [ -n "$M" ] && SRC=$(dirname "$M")
           fi
+          if [ -z "$SRC" ]; then echo "::error::Khong tim thay Makefile / Makefile.app"; exit 1; fi
+          echo "SRC=$SRC" >> $GITHUB_ENV
           ls -la "$SRC"
 
-      - name: 5. Build
+      - name: 6. Build
         shell: bash
         run: |
           set -o pipefail
@@ -141,31 +110,32 @@ jobs:
           MK=Makefile
           [ -f Makefile.app ] && MK=Makefile.app
           echo "Makefile: $MK"
-          # SDK 18.6 khong ton tai tren runner -> dung SDK moi nhat co san (latest)
-          perl -pi -e 's/iphone:clang:[0-9][0-9.]*/iphone:clang:latest/' "$MK"
+          perl -pi -e 's/iphone:clang:[0-9][0-9.]*/iphone:clang:latest/g' "$MK"
           grep -n "iphone:clang" "$MK" || true
+
           make -f "$MK" clean THEOS="$THEOS" >/dev/null 2>&1 || true
           if make -f "$MK" package FINALPACKAGE=1 THEOS="$THEOS" > build.log 2>&1; then
-            echo "==== BUILD OK ===="; tail -30 build.log
+            echo "==== BUILD OK ===="; tail -25 build.log
           else
-            echo "==== FAIL (arm64+arm64e) - thu lai arm64 ===="
-            tail -150 build.log
+            echo "==== FAIL lan 1 (arm64+arm64e) - thu lai arm64 ===="
+            tail -120 build.log
             make -f "$MK" clean THEOS="$THEOS" >/dev/null 2>&1 || true
             if make -f "$MK" package ARCHS=arm64 FINALPACKAGE=1 THEOS="$THEOS" > build2.log 2>&1; then
-              echo "==== BUILD OK (arm64) ===="; tail -30 build2.log
+              echo "==== BUILD OK (arm64) ===="; tail -25 build2.log
             else
-              echo "==== FAIL (arm64) ===="; tail -200 build2.log
-              echo "::error::Compile loi - xem log tren"
+              echo "==== FAIL lan 2 ===="
+              tail -200 build2.log
+              echo "::error::Compile loi - xem log phia tren"
               exit 1
             fi
           fi
           ls -la packages || true
 
-      - name: 6. Upload artifact
+      - name: 7. Upload artifact
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: build-${{ matrix.os }}
+          name: ipa-output
           if-no-files-found: warn
           path: |
             **/packages/*.ipa
@@ -174,33 +144,15 @@ jobs:
             **/build.log
             **/build2.log
 
-      - name: 7. Tao Release
+      - name: 8. Tao Release
         if: success()
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           F=$(ls "$SRC"/packages/*.ipa "$SRC"/packages/*.tipa "$SRC"/packages/*.deb 2>/dev/null | head -1)
-          if [ -z "$F" ]; then echo "::warning::packages/ rong"; exit 0; fi
-          TAG="build-${{ matrix.os }}"
-          gh release delete "$TAG" --yes --cleanup-tag 2>/dev/null || true
-          gh release create "$TAG" "$F" --title "IPA (${{ matrix.os }}) #$GITHUB_RUN_NUMBER" --notes "Auto build from $GITHUB_SHA"
-
-  check:
-    needs: build
-    if: always()
-    runs-on: ubuntu-latest
-    steps:
-      - name: Kiem tra da ra IPA chua
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          N=$(gh release list --limit 30 2>/dev/null | grep -c "#${{ github.run_number }}" || true)
-          if [ "${N:-0}" -eq 0 ]; then
-            echo "::error::Chua ra IPA o runner nao. Mo job bi do (x) o tren, xem 30 dong log cuoi."
-            exit 1
-          fi
-          echo "OK - co IPA trong tab Releases"
+          if [ -z "$F" ]; then echo "::warning::packages/ rong - xem artifact"; exit 0; fi
+          gh release delete build --yes --cleanup-tag 2>/dev/null || true
+          gh release create build "$F" --title "IPA build #$GITHUB_RUN_NUMBER" --notes "Auto build"
 
 
