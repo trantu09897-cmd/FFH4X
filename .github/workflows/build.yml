@@ -1,6 +1,6 @@
 name: Build IPA
 
-# Runner Linux: hang doi vai giay, build on dinh, khong bi treo "Queued" nhu macOS
+# Runner Linux: hang doi vai giay, khong bi treo "Queued" nhu macOS
 on:
   workflow_dispatch:
   push:
@@ -18,13 +18,62 @@ jobs:
       - name: 1. Lay source
         uses: actions/checkout@v4
 
-      - name: 2. Cache Theos
+      # scr.zip tren repo thuc chat la .tar.gz (doi ten), nen do kieu file truoc khi giai nen
+      # scr.zip tren repo thuc chat la .tar.gz (doi ten), nen do kieu file truoc khi giai nen
+      - name: 2. Giai nen source vao thu muc project/
+        shell: bash
+        run: |
+          set -e
+          rm -rf "$GITHUB_WORKSPACE/project" /tmp/src
+          mkdir -p "$GITHUB_WORKSPACE/project" /tmp/src
+
+          if [ -f Makefile.app ]; then
+            echo "== Source nam ngay thu muc goc repo =="
+            rsync -a --exclude=.git --exclude=project ./ "$GITHUB_WORKSPACE/project/"
+          else
+            FOUND=0
+            for F in scr.zip source.zip src.zip project.zip *.tar.gz *.tgz *.tar *.zip; do
+              [ -e "$F" ] || continue
+              echo "== Thu file: $F =="
+              if tar -tf "$F" >/dev/null 2>&1; then
+                echo "  -> dang tar/gzip, giai nen bang tar"
+                tar -xf "$F" -C /tmp/src && FOUND=1
+              elif unzip -tqq "$F" >/dev/null 2>&1; then
+                echo "  -> dang zip, giai nen bang unzip"
+                unzip -q -o "$F" -d /tmp/src && FOUND=1
+              else
+                echo "  -> khong doc duoc, bo qua"
+              fi
+              [ "$FOUND" = "1" ] && break
+            done
+            if [ "$FOUND" != "1" ]; then
+              echo "::error::Khong tim thay file source de giai nen. Up source (co Makefile.app) hoac dat ten file nen la scr.zip"
+              exit 1
+            fi
+            MK=$(find /tmp/src -maxdepth 4 -name Makefile.app | head -1)
+            if [ -z "$MK" ]; then
+              echo "::error::Giai nen xong nhung khong thay Makefile.app trong source"
+              find /tmp/src -maxdepth 3 -type d | head -20
+              exit 1
+            fi
+            echo "== Thu muc goc trong file nen: $(dirname "$MK") =="
+            cp -a "$(dirname "$MK")"/. "$GITHUB_WORKSPACE/project/"
+          fi
+
+          if [ ! -f "$GITHUB_WORKSPACE/project/Makefile.app" ]; then
+            echo "::error::project/ khong co Makefile.app"
+            exit 1
+          fi
+          echo "===== Cau truc project/ ====="
+          ls -la "$GITHUB_WORKSPACE/project" | head -20
+
+      - name: 3. Cache Theos
         uses: actions/cache@v4
         with:
           path: ~/theos
           key: theos-linux-clang10-sdk137-v2
 
-      - name: 3. Cai goi he thong (libtinfo5 + libssl1.1)
+      - name: 4. Cai goi he thong (libtinfo5 + libssl1.1)
         shell: bash
         run: |
           sudo apt-get update -y
@@ -58,7 +107,7 @@ jobs:
           sudo ldconfig || true
           ldconfig -p | grep -E 'libtinfo.so.5|libcrypto.so.1.1' | head -5
 
-      - name: 4. Cai Theos + SDK 13.7 + toolchain clang
+      - name: 5. Cai Theos + SDK 13.7 + toolchain clang
         shell: bash
         run: |
           export THEOS="$HOME/theos"
@@ -85,8 +134,9 @@ jobs:
           "$THEOS/toolchain/linux/iphone/bin/clang" --version | head -2
           "$THEOS/toolchain/linux/iphone/bin/ldid" 2>&1 | head -1
 
-      - name: 5. Build (Makefile.app, SDK 13.7, arm64)
+      - name: 6. Build (Makefile.app, SDK 13.7, arm64)
         shell: bash
+        working-directory: project
         run: |
           set -o pipefail
           make -f Makefile.app clean THEOS="$THEOS" >/dev/null 2>&1 || true
@@ -99,25 +149,31 @@ jobs:
             echo "::error::Build loi - xem log phia tren"
             exit 1
           fi
+          IPA=$(ls -1 packages/*.ipa 2>/dev/null | head -1)
+          if [ -z "$IPA" ]; then
+            echo "::error::Build xong nhung khong co file .ipa trong packages/"
+            ls -la packages 2>/dev/null || true
+            exit 1
+          fi
           ls -lh packages/
 
-      - name: 6. Upload artifact
+      - name: 7. Upload artifact
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: ipa-output
           if-no-files-found: warn
           path: |
-            packages/*.ipa
-            build.log
+            project/packages/*.ipa
+            project/build.log
 
-      - name: 7. Tao Release
+      - name: 8. Tao Release
         if: success()
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          F=$(ls packages/*.ipa 2>/dev/null | head -1)
+          F=$(ls project/packages/*.ipa 2>/dev/null | head -1)
           if [ -z "$F" ]; then echo "::warning::packages/ rong"; exit 0; fi
           gh release delete build --yes --cleanup-tag 2>/dev/null || true
           gh release create build "$F" --title "IPA build #$GITHUB_RUN_NUMBER" --notes "Auto build arm64 (SDK 13.7)"
