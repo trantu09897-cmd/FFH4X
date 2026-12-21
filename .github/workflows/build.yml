@@ -1,0 +1,123 @@
+name: Build IPA
+
+# Runner Linux: hang doi vai giay, build on dinh, khong bi treo "Queued" nhu macOS
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, master ]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: 1. Lay source
+        uses: actions/checkout@v4
+
+      - name: 2. Cache Theos
+        uses: actions/cache@v4
+        with:
+          path: ~/theos
+          key: theos-linux-clang10-sdk137-v2
+
+      - name: 3. Cai goi he thong (libtinfo5 + libssl1.1)
+        shell: bash
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y make git curl wget xz-utils zip unzip perl fakeroot dpkg-dev \
+                                  build-essential libssl-dev || true
+
+          # clang-10 cua Theos can libtinfo.so.5 (Ubuntu 24.04 da bo)
+          if ! ldconfig -p | grep -q 'libtinfo.so.5'; then
+            for U in \
+              "http://archive.ubuntu.com/ubuntu/pool/universe/n/ncurses/libtinfo5_6.3-2_amd64.deb" \
+              "http://archive.ubuntu.com/ubuntu/pool/universe/n/ncurses/libtinfo5_6.2-0ubuntu2.1_amd64.deb" \
+              "http://security.ubuntu.com/ubuntu/pool/universe/n/ncurses/libtinfo5_6.2-0ubuntu2.1_amd64.deb" ; do
+              if curl -fsSL --retry 2 -o /tmp/tinfo5.deb "$U"; then
+                sudo dpkg -i /tmp/tinfo5.deb || sudo dpkg-deb -x /tmp/tinfo5.deb /
+                break
+              fi
+            done
+          fi
+
+          # ldid di kem toolchain can libcrypto.so.1.1 (Ubuntu 24.04 da len 3.x)
+          if ! ldconfig -p | grep -q 'libcrypto.so.1.1'; then
+            for U in \
+              "http://archive.ubuntu.com/ubuntu/pool/main/o/openssl/libssl1.1_1.1.1f-1ubuntu2.24_amd64.deb" \
+              "http://security.ubuntu.com/ubuntu/pool/main/o/openssl/libssl1.1_1.1.1f-1ubuntu2.24_amd64.deb" ; do
+              if curl -fsSL --retry 2 -o /tmp/libssl11.deb "$U"; then
+                sudo dpkg -i /tmp/libssl11.deb || sudo dpkg-deb -x /tmp/libssl11.deb /
+                break
+              fi
+            done
+          fi
+          sudo ldconfig || true
+          ldconfig -p | grep -E 'libtinfo.so.5|libcrypto.so.1.1' | head -5
+
+      - name: 4. Cai Theos + SDK 13.7 + toolchain clang
+        shell: bash
+        run: |
+          export THEOS="$HOME/theos"
+          if [ ! -x "$THEOS/toolchain/linux/iphone/bin/clang" ] || [ ! -d "$THEOS/sdks/iPhoneOS13.7.sdk" ]; then
+            rm -rf "$THEOS"
+            git clone --depth 1 --recursive https://github.com/theos/theos.git "$THEOS"
+            rm -rf /tmp/sdkrepo
+            git clone --depth 1 --filter=blob:none --sparse https://github.com/theos/sdks.git /tmp/sdkrepo
+            git -C /tmp/sdkrepo sparse-checkout set iPhoneOS13.7.sdk
+            mkdir -p "$THEOS/sdks"
+            cp -a /tmp/sdkrepo/iPhoneOS13.7.sdk "$THEOS/sdks/" 2>/dev/null || true
+            rm -rf /tmp/sdkrepo
+            curl -L --fail --retry 3 -o /tmp/tc.tar.lzma \
+              https://github.com/sbingner/llvm-project/releases/download/v10.0.0-1/linux-ios-arm64e-clang-toolchain.tar.lzma
+            rm -rf "$THEOS/toolchain/linux/iphone"
+            mkdir -p "$THEOS/toolchain/linux/iphone"
+            tar -xf /tmp/tc.tar.lzma -C "$THEOS/toolchain/linux/iphone" --strip-components=1
+            chmod +x "$THEOS/toolchain/linux/iphone/bin/"*
+          fi
+          echo "THEOS=$THEOS" >> $GITHUB_ENV
+          echo "$THEOS/bin" >> $GITHUB_PATH
+          echo "$THEOS/toolchain/linux/iphone/bin" >> $GITHUB_PATH
+          ls -d "$THEOS"/sdks/*.sdk
+          "$THEOS/toolchain/linux/iphone/bin/clang" --version | head -2
+          "$THEOS/toolchain/linux/iphone/bin/ldid" 2>&1 | head -1
+
+      - name: 5. Build (Makefile.app, SDK 13.7, arm64)
+        shell: bash
+        run: |
+          set -o pipefail
+          make -f Makefile.app clean THEOS="$THEOS" >/dev/null 2>&1 || true
+          if make -f Makefile.app package FINALPACKAGE=1 ARCHS=arm64 THEOS="$THEOS" -j4 > build.log 2>&1; then
+            echo "==== BUILD OK ===="
+            tail -20 build.log
+          else
+            echo "==== BUILD FAIL ===="
+            tail -150 build.log
+            echo "::error::Build loi - xem log phia tren"
+            exit 1
+          fi
+          ls -lh packages/
+
+      - name: 6. Upload artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ipa-output
+          if-no-files-found: warn
+          path: |
+            packages/*.ipa
+            build.log
+
+      - name: 7. Tao Release
+        if: success()
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          F=$(ls packages/*.ipa 2>/dev/null | head -1)
+          if [ -z "$F" ]; then echo "::warning::packages/ rong"; exit 0; fi
+          gh release delete build --yes --cleanup-tag 2>/dev/null || true
+          gh release create build "$F" --title "IPA build #$GITHUB_RUN_NUMBER" --notes "Auto build arm64 (SDK 13.7)"
